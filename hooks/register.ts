@@ -68,6 +68,8 @@ const seenOf = new Map<string, string[]>()
 // in /watchd.
 let schedTool: ((input: Record<string, unknown>) => Promise<string>) | undefined
 let schedInfo = ''
+// The board as last read (every tick), for /watchd's list of tasks.
+let schedBoard: { board: S.Board; tz: string } | undefined
 let schedRelease: (() => Promise<void>) | undefined
 const SCHED_TOOL = 'schedule'
 const TICK_MS = 15_000
@@ -150,6 +152,15 @@ function report(now: number): string {
   }
   if (!info.size) blocks.push(`no watches (\`${CONFIG}\`)`)
   if (schedInfo) blocks.push(`⏰ **schedule** ${md(schedInfo)}`)
+  for (const u of schedBoard ? S.upcoming(schedBoard.board, now, schedBoard.tz) : []) {
+    const t = u.task
+    const head = `${t.cron !== undefined ? '🔁' : '⏱'} **${md(u.when)}**` +
+      (t.label ? ` ${md(t.label)}` : '') +
+      (t.cron !== undefined ? ` · \`${t.cron}\`` : '') +
+      (u.tz !== schedBoard!.tz ? ` ${u.tz}` : '') + ` · \`${t.id}\``
+    const p = t.prompt.replace(/\n/g, ' ⏎ ')
+    blocks.push(`${head}  \n↳ _${md(p.length > 100 ? p.slice(0, 100) + '…' : p)}_`)
+  }
   return blocks.join('\n\n')
 }
 
@@ -276,6 +287,7 @@ export const register: Register = on => {
       const save = (b: S.Board) => $.fs.write(file, JSON.stringify(b, null, 1) + '\n')
       let lastStatus = ''
       const describe = (b: S.Board, now: number) => {
+        schedBoard = { board: b, tz }
         const cron = b.tasks.filter(t => t.cron !== undefined).length
         const mine = !b.lease || b.lease.owner === owner || now - b.lease.beat >= S.LEASE_MS
         const soon = S.nextDue(b, now, tz)
@@ -301,6 +313,7 @@ export const register: Register = on => {
           b = await load()
         } catch (err) {
           schedInfo = `unreadable board \`${file}\`: ${err}`
+          schedBoard = undefined
           return
         }
         if (b.lease && b.lease.owner !== owner && now - b.lease.beat < S.LEASE_MS) return describe(b, now)

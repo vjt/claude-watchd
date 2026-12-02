@@ -138,6 +138,8 @@ both can add and remove tasks.
 `/watchd` lists each watch: state and for how long, lines delivered, when the
 last one came and what it said, restarts, whether it has a `seen` command, and
 the command itself; on top, whether a turn runs and how many lines are held.
+Below, the schedule: every task, soonest first, with its next time (in its own
+zone, named when not the system's), label, cron, id and the start of its prompt.
 
 ```
 watchd /home/me/project · turn idle · held 0
@@ -148,6 +150,14 @@ tail -F -n0 bot.stdout.log | grep --line-buffered '^MSG '
 
 🟡 alarms restarting 12s · 0 lines · last – · 1 restarts
 bash tools/alarms.sh
+
+⏰ schedule 2 tasks (1 cron, 1 at) · next Mon 09:00 backups · ticked here · …
+
+🔁 Mon 09:00 backups · 0 9 * * 1 · 3f9a0c12
+↳ check the backups
+
+⏱ 12-14 10:00 certificate Europe/Rome · 8b21d4e7
+↳ renew the certificate
 ```
 
 ## Failures

@@ -158,28 +158,44 @@ export function nextCron(c: Cron, t: number, tz: string): number | undefined {
   return undefined
 }
 
-// When the board's next task is due, short, in that task's zone: "18:00"
-// today, "Mon 09:00" within a week, "12-25 09:00" beyond; "now" if overdue;
-// then its label, if any.
-export function nextDue(board: Board, now: number, tz: string): string | undefined {
-  let best: { t: number; tz: string; label?: string } | undefined
-  for (const task of board.tasks) {
-    const z = task.tz ?? tz
-    let t: number | undefined = task.at
-    if (task.cron !== undefined) {
-      try { t = nextCron(parseCron(task.cron), now, z) } catch { t = undefined }
-    }
-    if (t !== undefined && (!best || t < best.t)) best = { t, tz: z, label: task.label }
-  }
-  if (!best) return undefined
-  const label = best.label ? ` ${best.label.length > 24 ? best.label.slice(0, 23) + '…' : best.label}` : ''
-  if (best.t <= now) return `now${label}`
-  const w = wall(best.t, best.tz), today = wall(now, best.tz)
+// When a task fires next: its time, or the cron's next match; undefined for
+// an invalid cron or one that matches nothing within a year.
+export function nextOf(task: Task, now: number, tz: string): number | undefined {
+  if (task.cron === undefined) return task.at
+  try { return nextCron(parseCron(task.cron), now, task.tz ?? tz) } catch { return undefined }
+}
+
+// A time, short, in `tz`: "18:00" today, "Mon 09:00" within a week,
+// "12-25 09:00" beyond; "now" if past.
+export function short(t: number, now: number, tz: string): string {
+  if (t <= now) return 'now'
+  const w = wall(t, tz), today = wall(now, tz)
   const p = (n: number) => String(n).padStart(2, '0')
   const hm = `${p(w.h)}:${p(w.mi)}`
-  if (w.y === today.y && w.mo === today.mo && w.d === today.d) return hm + label
-  if (best.t - now < 6 * 86_400_000) return `${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][w.dow]} ${hm}${label}`
-  return `${p(w.mo)}-${p(w.d)} ${hm}${label}`
+  if (w.y === today.y && w.mo === today.mo && w.d === today.d) return hm
+  if (t - now < 6 * 86_400_000) return `${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][w.dow]} ${hm}`
+  return `${p(w.mo)}-${p(w.d)} ${hm}`
+}
+
+// Every task with when it fires next, soonest first; those that never fire last.
+export type Upcoming = { task: Task; next?: number; when: string; tz: string }
+export function upcoming(board: Board, now: number, tz: string): Upcoming[] {
+  return board.tasks
+    .map(task => {
+      const z = task.tz ?? tz
+      const next = nextOf(task, now, tz)
+      return { task, next, tz: z, when: next === undefined ? 'never' : short(next, now, z) }
+    })
+    .sort((a, b) => (a.next ?? Infinity) - (b.next ?? Infinity))
+}
+
+// When the board's next task is due, short, in that task's zone, then its
+// label, if any.
+export function nextDue(board: Board, now: number, tz: string): string | undefined {
+  const best = upcoming(board, now, tz)[0]
+  if (best?.next === undefined) return undefined
+  const l = best.task.label
+  return best.when + (l ? ` ${l.length > 24 ? l.slice(0, 23) + '…' : l}` : '')
 }
 
 // ---- the tick ----------------------------------------------------------------

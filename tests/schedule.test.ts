@@ -81,3 +81,19 @@ test('nextDue: the soonest task, short', async () => {
   expect(S.nextDue(b([{ id: 'l', prompt: 'p', created: 0, at: at('2026-12-02T17:00:00Z'), label: 'giro posta' }]), now, ROME)).toBe('18:00 giro posta')
   expect(S.nextCron(S.parseCron('30 2 29 2 *'), now, 'UTC')).toBe(undefined)  // no Feb 29 within a year
 })
+
+test('upcoming: every task, soonest first, never last', async () => {
+  const now = at('2026-12-02T13:00:00Z')  // Wed 14:00 Rome
+  const b: S.Board = { cronFired: {}, tasks: [
+    { id: 'n', prompt: 'p', created: 0, cron: '30 2 29 2 *' },
+    { id: 'w', prompt: 'p', created: 0, cron: '0 9 * * 1', tz: ROME, label: 'weekly' },
+    { id: 'a', prompt: 'p', created: 0, at: at('2026-12-02T17:00:00Z') },
+    { id: 'x', prompt: 'p', created: 0, cron: 'bad' },
+    { id: 'o', prompt: 'p', created: 0, at: now - 1 },
+  ] }
+  const u = S.upcoming(b, now, ROME)
+  expect(u.map(x => [x.task.id, x.when])).toEqual([['o', 'now'], ['a', '18:00'], ['w', 'Mon 09:00'], ['n', 'never'], ['x', 'never']])
+  expect(u[2]!.next).toBe(at('2026-12-07T08:00:00Z'))
+  expect(S.nextDue(b, now, ROME)).toBe('now')
+  expect(S.nextDue({ cronFired: {}, tasks: [b.tasks[0]!] }, now, ROME)).toBe(undefined)
+})
