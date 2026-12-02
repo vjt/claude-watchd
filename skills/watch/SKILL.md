@@ -1,6 +1,6 @@
 ---
 name: watch
-description: Add, change, remove or list the session-long watches of watchd (.claude/watchd.json). Use when the user asks to watch, tail, follow or monitor a log, a file, a command, a service or a queue for the whole session, to be told when something happens, to stop watching something, or what is being watched. Use it instead of the Monitor tool for anything meant to last longer than one task.
+description: Add, change, remove or list the session-long watches of watchd (.claude/watchd.json), and its durable schedule (mcp__watchd__schedule). Use when the user asks to watch, tail, follow or monitor a log, a file, a command, a service or a queue for the whole session, to be told when something happens, to stop watching something, or what is being watched. Use it instead of the Monitor tool for anything meant to last longer than one task, and instead of CronCreate for anything promised for later.
 ---
 
 # Watches with watchd
@@ -66,6 +66,18 @@ Tell the user in one line what is watched and what will wake you.
   a changed `seen` does not.
 - **Stop**: delete the entry; watchd stops it and says so.
 - **List**: read the file; `/watchd` shows live state, lines, restarts.
+
+## Promises for later: the schedule
+
+With the config present, the session has a tool `mcp__watchd__schedule`: a
+prompt that comes back to you as `[schedule] <id> (<label>): <prompt>` at a
+time (`action: "at"`, `when`: `+90m`, `+2h`, `+1d`, an ISO time with offset,
+or `2026-12-03 09:00` in `tz`) or on a cron (`action: "cron"`, 5 fields, wall
+clock in `tz`); `rm` by id, `list` with the next time of each. Use it, never
+`CronCreate`, for anything promised for later: the board is a file, so it
+survives /exit, crashes and reboots, and a one-shot missed meanwhile arrives
+`LATE` when the next session starts. Write the prompt as the whole instruction
+your future self needs: it arrives with none of today's context.
 
 ## When events arrive
 

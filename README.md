@@ -108,6 +108,31 @@ puts a 👀 on the Telegram messages):
   "seen": ["python3", "/path/to/claude-tgbot/hooks/turn.py", "--seen", "/path/to/consumer"] }
 ```
 
+## Schedule
+
+In a project with a `.claude/watchd.json`, the session also gets a tool,
+`mcp__watchd__schedule`: prompts that come back to the model as
+`[schedule] <id> (<label>): <prompt>` lines, once at a time or on a cron.
+
+> remind me tomorrow at 9 to renew the certificate
+>
+> every Monday at 9, check the backups
+
+Unlike `CronCreate`, which dies with the process, the board is a file
+(`$CLAUDE_PLUGIN_DATA/schedule/<project>.json`, one per directory, outside the
+project), so `/exit`, a crash or a reboot loses nothing: a one-shot that came
+due while no session ran arrives `LATE` when the next one starts, and leaves
+the board only once its line has reached the model. A recurring task fires
+once per match; one missed by more than 10 minutes is not replayed.
+
+- `at`: `when` is `+90m`, `+2h`, `+1d`, an ISO time with its offset, or
+  `2026-12-03 09:00` read in `tz`.
+- `cron`: 5 fields, wall clock in `tz` (an IANA name; default the system's).
+- `rm` by id; `list` shows every task with its next time.
+
+Two sessions in one directory: one ticks the board (a lease, released on exit),
+both can add and remove tasks.
+
 ## Listing the watches
 
 `/watchd` lists each watch: state and for how long, lines delivered, when the
@@ -133,7 +158,8 @@ bash tools/alarms.sh
   which is reported too.
 - An unreadable or invalid `watchd.json` is reported, and the running watches
   are left as they were.
-- The status line reads `watchd 3/3`, or `watchd 2/3 down: alarms`.
+- The status line reads `3 watches · ⏰ 2, next Mon 09:00`, or
+  `2/3 watches, alarms down`.
 - stderr of a watch goes to the debug log (`claude --debug`), not to the model.
 
 ## Telling watchd is on

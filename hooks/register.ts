@@ -1,4 +1,5 @@
 import type { Hook, Register } from 'claude-code'
+import * as S from './schedule'
 
 // watchd: long-lived event watchers for a Claude Code session, with no
 // 30-minute cap. A watch is a command; each line it prints on stdout is an
@@ -21,16 +22,24 @@ import type { Hook, Register } from 'claude-code'
 //
 // A watch that exits is reported and restarted after RESTART_MS. One that
 // exits MAX_FAILS times in a row, each within STABLE_MS of its start, is given
-// up, and that is reported too. The status line reads `watchd up/total`, with
-// the names of the watches that are down.
+// up, and that is reported too. The status line counts the watches, names
+// those down, and gives the schedule's size and next time.
 //
 // Every child, and everything it forks, carries WATCHD=<name> and
 // WATCHD_DIR=<session cwd> in its environment, so a script can tell watchd
 // is on for its project (other sessions' watches carry other dirs):
 //   grep -lsxzF "WATCHD_DIR=$PWD" /proc/[0-9]*/environ
+//
+// With the config, the session also gets a durable schedule (schedule.ts): a
+// tool, mcp__watchd__schedule, that adds prompts due at a time or on a cron,
+// and a tick that hands each due one over as a `[schedule]` line. The board is
+// a file per project under the plugin's data folder (CLAUDE_PLUGIN_DATA), so
+// it survives /exit, crashes and reboots, and stays out of the project. One
+// session per directory ticks it (a lease). A one-shot leaves the board only
+// once its line reached the model: at least once, never lost.
 
 type Watch = { name: string; argv?: string[]; command?: string; seen?: string[] | string }
-type Held = { name: string; line: string }
+type Held = { name: string; line: string; onTaken?: () => void }
 type Entry = { key: string; stopped: boolean; child?: AsyncGenerator<unknown, unknown> }
 
 const CONFIG = '.claude/watchd.json'
@@ -55,11 +64,20 @@ let timer = false
 // The session's directory, and each watch's `seen` command, from the config.
 let home = ''
 const seenOf = new Map<string, string[]>()
+// The schedule, once the config is found: the tool's handler, and its line
+// in /watchd.
+let schedTool: ((input: Record<string, unknown>) => Promise<string>) | undefined
+let schedInfo = ''
+let schedRelease: (() => Promise<void>) | undefined
+const SCHED_TOOL = 'schedule'
+const TICK_MS = 15_000
+const SCHED_MATCH = new RegExp(`^mcp__watchd__${SCHED_TOOL}$`)
 
 // Takes what is held, as the text the model reads, and runs the `seen`
 // command of each watch with lines in it, those lines on its stdin (no
-// prefix), so a watch can tell its source they reached the model.
-function take($: Dollar): string {
+// prefix), so a watch can tell its source they reached the model. `taken`
+// runs the lines' own callbacks: the caller calls it once the text is in.
+function take($: Dollar): { text: string; taken: () => void } {
   const batch = held
   held = []
   const byName = new Map<string, string[]>()
@@ -75,7 +93,12 @@ function take($: Dollar): string {
       }
     })()
   }
-  return batch.map(h => `[${h.name}] ${h.line}`).join('\n')
+  const taken = () => {
+    for (const h of batch) {
+      try { h.onTaken?.() } catch (err) { $.ui.log(`watchd ${h.name}: ${err}`, { to: 'debug' }) }
+    }
+  }
+  return { text: batch.map(h => `[${h.name}] ${h.line}`).join('\n'), taken }
 }
 
 // Submits what is held, unless a prompt of ours is still waiting for its turn.
@@ -83,9 +106,10 @@ function take($: Dollar): string {
 // behind it.
 function submit($: Dollar) {
   if (submitted || !held.length) return
-  const text = take($)
+  const { text, taken } = take($)
   submitted = true
   $.prompt.submit({ text })
+    .then(taken)
     .catch(err => $.ui.log(`watchd: submit failed: ${err}`, { to: 'debug' }))
     .finally(() => { submitted = false; flush($) })
 }
@@ -125,11 +149,29 @@ function report(now: number): string {
     blocks.push(rows.join('  \n'))
   }
   if (!info.size) blocks.push(`no watches (\`${CONFIG}\`)`)
+  if (schedInfo) blocks.push(`⏰ **schedule** ${md(schedInfo)}`)
   return blocks.join('\n\n')
 }
 
 export const register: Register = on => {
   let started = false
+
+  // Answered here, ahead of the permission check: the board is the session's
+  // own, nothing outside it runs.
+  on('tool.call', { tool: SCHED_MATCH }, async ($, e) => {
+    if (!schedTool) return { deny: `watchd: no ${CONFIG} in this session's directory, so no schedule` }
+    try {
+      const text: string = await schedTool(e as unknown as Record<string, unknown>)
+      return { result: text } as { result: never }
+    } catch (err) {
+      return { deny: `schedule: ${err instanceof Error ? err.message : err}` }
+    }
+  })
+
+  on('session.end', async ($, e, next) => {
+    if (e.reason !== 'clear') await schedRelease?.().catch(() => undefined)
+    return next(e)
+  })
 
   on('command.run', { command: 'watchd' }, async $ => ({ text: report(await $.clock.now()), isTextDisplayOnly: true }))
 
@@ -155,7 +197,8 @@ export const register: Register = on => {
     turn ??= 'running'
     if (!held.length) return result
     try {
-      const text = take($)
+      const { text, taken } = take($)
+      taken()
       return { ...result, additionalContext: [...(result.additionalContext ?? []), text] }
     } catch (err) {
       $.ui.log(`watchd: handing lines over failed: ${err}`, { to: 'debug' })
@@ -179,16 +222,23 @@ export const register: Register = on => {
     const entries = new Map<string, Entry>()
     const states = new Map<string, 'up' | 'restarting' | 'dead'>()
 
-    const emit = (name: string, line: string) => {
-      held.push({ name, line })
+    const emit = (name: string, line: string, onTaken?: () => void) => {
+      held.push({ name, line, onTaken })
       flush($)
     }
 
+    // The engine already prefixes the plugin's name: `6 watches · ⏰ 2, next
+    // Mon 09:00`, or `5/6 watches, gmail down · ...`.
+    let schedStatus = ''
     const showStatus = () => {
-      if (!states.size) return $.ui.status(undefined)
-      const down = [...states].filter(([, s]) => s !== 'up').map(([n]) => n)
-      const up = states.size - down.length
-      $.ui.status(`watchd ${up}/${states.size}${down.length ? ` down: ${down.join(',')}` : ''}`)
+      const parts: string[] = []
+      if (states.size) {
+        const down = [...states].filter(([, s]) => s !== 'up').map(([n]) => n)
+        const n = `${states.size} watch${states.size === 1 ? '' : 'es'}`
+        parts.push(down.length ? `${states.size - down.length}/${n}, ${down.join(' ')} down` : n)
+      }
+      if (schedStatus) parts.push(schedStatus)
+      $.ui.status(parts.length ? parts.join(' · ') : undefined)
     }
 
     // A loop left behind by a stop must not touch the state of its successor.
@@ -200,6 +250,157 @@ export const register: Register = on => {
       showStatus()
     }
 
+
+    // The schedule board of this directory. Every change is read, changed and
+    // written under `serial`, so the tick and the tool never interleave here;
+    // another session in the same directory only adds and removes tasks (the
+    // lease keeps its tick quiet), a narrow window this accepts.
+    const startSchedule = async () => {
+      const env = await $.process.hookEnv()
+      const data = env.CLAUDE_PLUGIN_DATA
+      if (!data) throw new Error('no CLAUDE_PLUGIN_DATA')
+      const file = `${data}/schedule/${S.slug(dir)}.json`
+      // The process, not the session: a /clear changes the session id, a
+      // reload of this module starts over, the process stays.
+      const owner = `pid ${env.CLAUDE_PID || S.newId()}`
+      const tz = S.systemTz()
+      const inflight = new Set<string>()
+      let chain: Promise<unknown> = Promise.resolve()
+      const serial = <T>(fn: () => Promise<T>): Promise<T> => {
+        const p = chain.then(fn)
+        chain = p.catch(() => undefined)
+        return p
+      }
+      const load = async (): Promise<S.Board> =>
+        (await $.fs.exists(file)) ? S.parseBoard((await $.fs.read(file)) as string) : S.emptyBoard()
+      const save = (b: S.Board) => $.fs.write(file, JSON.stringify(b, null, 1) + '\n')
+      let lastStatus = ''
+      const describe = (b: S.Board, now: number) => {
+        const cron = b.tasks.filter(t => t.cron !== undefined).length
+        const mine = !b.lease || b.lease.owner === owner || now - b.lease.beat >= S.LEASE_MS
+        const soon = S.nextDue(b, now, tz)
+        schedInfo = `${b.tasks.length} tasks (${cron} cron, ${b.tasks.length - cron} at)` +
+          `${soon ? ` · next ${soon}` : ''} · ${mine ? 'ticked here' : 'ticked by another session'} · ${file}`
+        schedStatus = b.tasks.length ? `⏰ ${b.tasks.length}${soon ? `, next ${soon}` : ''}` : ''
+        if (schedStatus !== lastStatus) { lastStatus = schedStatus; showStatus() }
+      }
+
+      // A one-shot leaves the board once its line is in front of the model.
+      const delivered = (id: string) => void serial(async () => {
+        const b = await load()
+        b.tasks = b.tasks.filter(t => t.id !== id)
+        await save(b)
+        inflight.delete(id)
+        describe(b, await $.clock.now())
+      }).catch(err => $.ui.log(`watchd schedule: removing ${id} failed: ${err}`, { to: 'debug' }))
+
+      const tick = () => serial(async () => {
+        const now = await $.clock.now()
+        let b: S.Board
+        try {
+          b = await load()
+        } catch (err) {
+          schedInfo = `unreadable board \`${file}\`: ${err}`
+          return
+        }
+        if (b.lease && b.lease.owner !== owner && now - b.lease.beat < S.LEASE_MS) return describe(b, now)
+        b.lease = { owner, beat: now }
+        const fires = S.due(b, now, inflight, tz)
+        await save(b)
+        describe(b, now)
+        for (const f of fires) {
+          if (f.oneShot) inflight.add(f.id)
+          emit('schedule', f.text, f.oneShot ? () => delivered(f.id) : undefined)
+        }
+      }).catch(err => $.ui.log(`watchd schedule: tick failed: ${err}`, { to: 'debug' }))
+
+      schedTool = async input => {
+        const str = (k: string) => typeof input[k] === 'string' && (input[k] as string).trim() ? (input[k] as string).trim() : undefined
+        const action = str('action')
+        const now = await $.clock.now()
+        const ttz = str('tz') ? S.checkTz(str('tz')!) : undefined
+        if (action === 'list') return serial(async () => S.listing(await load(), now, tz))
+        if (action === 'rm') {
+          const id = str('id')
+          if (!id) throw new Error('rm needs id')
+          return serial(async () => {
+            const b = await load()
+            if (!b.tasks.some(t => t.id === id)) throw new Error(`no task ${id}`)
+            b.tasks = b.tasks.filter(t => t.id !== id)
+            delete b.cronFired[id]
+            await save(b)
+            describe(b, now)
+            return `removed ${id}`
+          })
+        }
+        if (action !== 'at' && action !== 'cron') throw new Error('action is at, cron, rm or list')
+        const prompt = str('prompt')
+        if (!prompt) throw new Error(`${action} needs prompt`)
+        const task: S.Task = { id: S.newId(), prompt, created: now }
+        const label = str('label')
+        if (label) task.label = label
+        if (ttz) task.tz = ttz
+        let said: string
+        if (action === 'at') {
+          const when = str('when')
+          if (!when) throw new Error('at needs when')
+          task.at = S.parseWhen(when, now, ttz ?? tz)
+          said = task.at <= now ? 'added, in the past: fires at the next tick' : 'added'
+        } else {
+          const cron = str('cron')
+          if (!cron) throw new Error('cron needs cron')
+          const c = S.parseCron(cron)
+          task.cron = cron
+          const upcoming = S.nextCron(c, now, ttz ?? tz)
+          said = upcoming === undefined ? 'added, but it matches no minute within a year' : 'added'
+        }
+        await serial(async () => {
+          const b = await load()
+          b.tasks.push(task)
+          await save(b)
+          describe(b, now)
+        })
+        return `${said}\n${S.listing({ tasks: [task], cronFired: {} }, now, tz)}`
+      }
+
+      await $.tool.register({
+        name: SCHED_TOOL,
+        isDeferred: false,
+        description:
+          'Durable schedule (watchd): a prompt that comes back to you as a line `[schedule] <id> (<label>): <prompt>` ' +
+          'at a given time or on a cron. Kept in a file, so it survives /exit, crashes and reboots, unlike CronCreate: ' +
+          'use this for anything promised for later ("tomorrow at 9", "every Monday"). Write the prompt as the ' +
+          'self-contained instruction your future self needs. ' +
+          'action=at: `when` ("+90m", "+2h", "+1d", "2026-12-03T09:00+01:00", or "2026-12-03 09:00" read as wall clock in tz), `prompt`, optional `label`, `tz`. ' +
+          'action=cron: `cron` (5 fields: minute hour day-of-month month day-of-week, wall clock in tz), `prompt`, optional `label`, `tz`. ' +
+          `action=rm: \`id\`. action=list: every task with its next time. tz is an IANA name, default ${tz}. ` +
+          'A one-shot leaves the board once delivered; one due while no session ran comes LATE when the next starts. ' +
+          'A recurring one fires once per match, a missed one is not replayed beyond 10 minutes.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            action: { type: 'string', enum: ['at', 'cron', 'rm', 'list'] },
+            when: { type: 'string' },
+            cron: { type: 'string' },
+            prompt: { type: 'string' },
+            label: { type: 'string', description: 'a short name for the task' },
+            tz: { type: 'string', description: `IANA time zone, default ${tz}` },
+            id: { type: 'string' },
+          },
+          required: ['action'],
+        },
+      })
+      // On the way out the lease goes, so the next session ticks at once.
+      schedRelease = () => serial(async () => {
+        const b = await load()
+        if (b.lease?.owner !== owner) return
+        delete b.lease
+        await save(b)
+      })
+      void tick()
+      $.clock.every(TICK_MS, () => { void tick() })
+    }
+    let scheduling = false
 
     const run = async (w: Watch, entry: Entry) => {
       const argv = w.argv ?? ['bash', '-c', w.command as string]
@@ -252,6 +453,14 @@ export const register: Register = on => {
       busy = true
       try {
         const text = (await $.fs.exists(config)) ? ((await $.fs.read(config)) as string) : ''
+        // Awaited, so the tool is listed from the session's first turn.
+        if (text && !scheduling) {
+          scheduling = true
+          await startSchedule().catch(err => {
+            schedInfo = `failed to start: ${err}`
+            $.ui.log(`watchd schedule: ${err}`, { to: 'debug' })
+          })
+        }
         if (text === lastText) return
         lastText = text
         let watches: Watch[] = []
