@@ -78,5 +78,6 @@ test('nextDue: the soonest task, short', async () => {
   expect(S.nextDue(b([{ id: 'c', prompt: 'p', created: 0, cron: '0 9 * * 1', tz: ROME }]), now, 'UTC')).toBe('Mon 09:00')
   expect(S.nextDue(b([{ id: 'c', prompt: 'p', created: 0, cron: '0 9 25 12 *', tz: ROME }]), now, 'UTC')).toBe('12-25 09:00')
   expect(S.nextDue(b([{ id: 'o', prompt: 'p', created: 0, at: now - 1 }]), now, ROME)).toBe('now')
+  expect(S.nextDue(b([{ id: 'l', prompt: 'p', created: 0, at: at('2026-12-02T17:00:00Z'), label: 'giro posta' }]), now, ROME)).toBe('18:00 giro posta')
   expect(S.nextCron(S.parseCron('30 2 29 2 *'), now, 'UTC')).toBe(undefined)  // no Feb 29 within a year
 })

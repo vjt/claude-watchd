@@ -158,7 +158,7 @@ bash tools/alarms.sh
   which is reported too.
 - An unreadable or invalid `watchd.json` is reported, and the running watches
   are left as they were.
-- The status line reads `3 watches · ⏰ 2, next Mon 09:00`, or
+- The status line reads `3 watches · ⏰ 2, next Mon 09:00 backups`, or
   `2/3 watches, alarms down`.
 - stderr of a watch goes to the debug log (`claude --debug`), not to the model.
 

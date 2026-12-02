@@ -159,25 +159,27 @@ export function nextCron(c: Cron, t: number, tz: string): number | undefined {
 }
 
 // When the board's next task is due, short, in that task's zone: "18:00"
-// today, "Mon 09:00" within a week, "12-25 09:00" beyond; "now" if overdue.
+// today, "Mon 09:00" within a week, "12-25 09:00" beyond; "now" if overdue;
+// then its label, if any.
 export function nextDue(board: Board, now: number, tz: string): string | undefined {
-  let best: { t: number; tz: string } | undefined
+  let best: { t: number; tz: string; label?: string } | undefined
   for (const task of board.tasks) {
     const z = task.tz ?? tz
     let t: number | undefined = task.at
     if (task.cron !== undefined) {
       try { t = nextCron(parseCron(task.cron), now, z) } catch { t = undefined }
     }
-    if (t !== undefined && (!best || t < best.t)) best = { t, tz: z }
+    if (t !== undefined && (!best || t < best.t)) best = { t, tz: z, label: task.label }
   }
   if (!best) return undefined
-  if (best.t <= now) return 'now'
+  const label = best.label ? ` ${best.label.length > 24 ? best.label.slice(0, 23) + '…' : best.label}` : ''
+  if (best.t <= now) return `now${label}`
   const w = wall(best.t, best.tz), today = wall(now, best.tz)
   const p = (n: number) => String(n).padStart(2, '0')
   const hm = `${p(w.h)}:${p(w.mi)}`
-  if (w.y === today.y && w.mo === today.mo && w.d === today.d) return hm
-  if (best.t - now < 6 * 86_400_000) return `${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][w.dow]} ${hm}`
-  return `${p(w.mo)}-${p(w.d)} ${hm}`
+  if (w.y === today.y && w.mo === today.mo && w.d === today.d) return hm + label
+  if (best.t - now < 6 * 86_400_000) return `${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][w.dow]} ${hm}${label}`
+  return `${p(w.mo)}-${p(w.d)} ${hm}${label}`
 }
 
 // ---- the tick ----------------------------------------------------------------
