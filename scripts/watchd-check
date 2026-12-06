@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# watchd-check [data dir]: is each session's watchd alive? Read from outside the
+# sessions, from the schedule boards. The session that ticks a board holds its
+# lease, which names its process ("pid N"), and beats it every tick. A lease
+# whose process still runs but whose beat is LEASE_MS old or older (the plugin's
+# own number, read from hooks/schedule.ts) is a watchd that stopped inside a
+# session that did not. One line per board:
+#   ok     the lease beats
+#   DEAD   its process runs (and started before the last beat), the beat stopped
+#   gone   its process is gone, or the pid is now a newer process: the session
+#          ended without releasing it; the next session in that directory takes it
+#   free   no lease: released on exit, or nobody ticks this board
+#   ?      the lease names no pid (the session gave no CLAUDE_PID)
+# and the number of processes carrying that directory as WATCHD_DIR (the
+# watches and their children), when the state file names the directory.
+# The data dir defaults to $CLAUDE_PLUGIN_DATA, else the one a checkout loaded
+# with --plugin-dir or CLAUDE_CODE_PLUGIN_DIRS gets. Exit 1 if any is DEAD.
+# Linux: it reads /proc.
+set -euo pipefail
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+data=${1:-${CLAUDE_PLUGIN_DATA:-$HOME/.claude/plugins/data/watchd-inline}}
+lease_ms=$(sed -n 's/^export const LEASE_MS = \([0-9_]*\).*/\1/p' "$here/../hooks/schedule.ts" | tr -d _)
+[ -n "$lease_ms" ] || { echo "watchd-check: no LEASE_MS in $here/../hooks/schedule.ts" >&2; exit 2; }
+now=$(date +%s%3N)
+hz=$(getconf CLK_TCK)
+boot=$(awk '/^btime/ { print $2 }' /proc/stat)
+
+# When process $1 started, epoch ms; nothing when there is no such process.
+started() {
+  local s
+  s=$(cat "/proc/$1/stat" 2>/dev/null) || return 0
+  s=${s##*) }        # past "pid (comm) ": the fields from the 3rd on
+  set -- $s
+  echo $(( boot * 1000 + ${20} * 1000 / hz ))   # field 22, starttime in ticks since boot
+}
+
+dead=0
+for board in "$data"/schedule/*.json; do
+  [ -e "$board" ] || continue
+  slug=$(basename "$board" .json)
+  dir=$(jq -r '.dir // empty' "$data/state/$slug.json" 2>/dev/null || true)
+  lease=$(jq -r '.lease // empty | "\(.owner)\t\(.beat)"' "$board")
+  if [ -z "$lease" ]; then
+    verdict=free detail='no lease'
+  else
+    owner=${lease%%$'\t'*} beat=${lease#*$'\t'}
+    pid=${owner#pid }
+    detail="$owner, beat $(( (now - beat) / 1000 ))s ago"
+    if ! [[ $pid =~ ^[0-9]+$ ]]; then
+      verdict='?'
+    else
+      start=$(started "$pid")
+      if [ -z "$start" ] || [ "$start" -gt "$beat" ]; then verdict=gone
+      elif [ $(( now - beat )) -ge "$lease_ms" ]; then verdict=DEAD dead=1
+      else verdict=ok
+      fi
+    fi
+  fi
+  if [ -n "$dir" ]; then
+    procs=$(grep -lsxzF "WATCHD_DIR=$dir" /proc/[0-9]*/environ | wc -l || true)
+    printf '%-4s %s: %s; %s watch processes\n' "$verdict" "$dir" "$detail" "$procs"
+  else
+    printf '%-4s %s: %s\n' "$verdict" "$slug" "$detail"
+  fi
+done
+exit $dead

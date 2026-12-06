@@ -12,9 +12,11 @@ import { snapshot } from './snapshot'
 // ends is submitted then. A long single tool call still holds them until it
 // returns: nothing gets in mid-call.
 //
-// Watches come from <session cwd>/.claude/watchd.json, re-read every POLL_MS:
-// the directory the session started in, pinned, not wherever its shell is now.
-// an added watch starts, a removed one is stopped, a changed one restarts.
+// Watches come from <project root>/.claude/watchd.json, re-read every POLL_MS.
+// The root is where the session started ($.session.root()): a `cd` in its
+// shell never moves it, so neither the config nor the watches follow the
+// shell around, at the first load or at a reload.
+// An added watch starts, a removed one is stopped, a changed one restarts.
 //   { "watches": [
 //       { "name": "irc",    "argv": ["bash", "tools/tail-irc.sh"] },
 //       { "name": "alarms", "command": "tail -n0 -F a.log | grep --line-buffered X" } ] }
@@ -26,8 +28,16 @@ import { snapshot } from './snapshot'
 // up, and that is reported too. The status line counts the watches, names
 // those down, and gives the schedule's size and next time.
 //
+// The watches depend on the config alone. Their poll runs on its own timer,
+// set before anything else is awaited, and the data folder and the schedule
+// are set up beside them, never in their way: a step that fails, or never
+// answers, costs the schedule and the state file, not the watches. A step
+// that fails is a problem, by part: in the status line, /watchd and the state
+// file while it lasts, and handed to the model as a `[watchd]` line when it
+// starts and when it ends.
+//
 // Every child, and everything it forks, carries WATCHD=<name> and
-// WATCHD_DIR=<session cwd> in its environment, so a script can tell watchd
+// WATCHD_DIR=<project root> in its environment, so a script can tell watchd
 // is on for its project (other sessions' watches carry other dirs):
 //   grep -lsxzF "WATCHD_DIR=$PWD" /proc/[0-9]*/environ
 // and WATCHD_STATE=<file>: the watches and the schedule as JSON (snapshot.ts),
@@ -38,8 +48,10 @@ import { snapshot } from './snapshot'
 // and a tick that hands each due one over as a `[schedule]` line. The board is
 // a file per project under the plugin's data folder (CLAUDE_PLUGIN_DATA), so
 // it survives /exit, crashes and reboots, and stays out of the project. One
-// session per directory ticks it (a lease). A one-shot leaves the board only
-// once its line reached the model: at least once, never lost.
+// session per directory ticks it (a lease, beaten every tick: one that stops
+// beating while its process lives is a dead watchd, scripts/watchd-check). A
+// one-shot leaves the board only once its line reached the model: at least
+// once, never lost.
 
 type Watch = { name: string; argv?: string[]; command?: string; seen?: string[] | string }
 type Held = { name: string; line: string; onTaken?: () => void }
@@ -55,6 +67,7 @@ const MAX_FAILS = 5
 const keyOf = (w: Watch) => JSON.stringify([w.argv, w.command])
 const isValid = (w: Watch) => typeof w?.name === 'string' &&
   (Array.isArray(w.argv) ? w.argv.length > 0 : typeof w?.command === 'string')
+const said = (err: unknown) => err instanceof Error ? err.message : String(err)
 
 type Dollar = Parameters<Hook<'session.start'>>[0]
 
@@ -78,6 +91,12 @@ const SCHED_TOOL = 'schedule'
 const TICK_MS = 15_000
 const SCHED_MATCH = new RegExp(`^mcp__watchd__${SCHED_TOOL}$`)
 
+// What is failing now, part → error. `fail` and `ok` are set by session.start
+// (they tell the model and redraw); until then they only record.
+const problems = new Map<string, string>()
+let fail: (part: string, err: unknown, tell?: boolean) => void = (part, err) => { problems.set(part, said(err)) }
+let ok: (part: string, tell?: boolean) => void = part => { problems.delete(part) }
+
 // Takes what is held, as the text the model reads, and runs the `seen`
 // command of each watch with lines in it, those lines on its stdin (no
 // prefix), so a watch can tell its source they reached the model. `taken`
@@ -93,8 +112,9 @@ function take($: Dollar): { text: string; taken: () => void } {
     void (async () => {
       try {
         for await (const _ of $.process.spawn({ argv, cwd: home, input: lines.join('\n') + '\n' })) { /* drain */ }
+        ok(`${name} seen`)
       } catch (err) {
-        $.ui.log(`watchd ${name}: seen failed: ${err}`, { to: 'debug' })
+        fail(`${name} seen`, err)
       }
     })()
   }
@@ -108,14 +128,14 @@ function take($: Dollar): { text: string; taken: () => void } {
 
 // Submits what is held, unless a prompt of ours is still waiting for its turn.
 // Never awaited, so a prompt the engine keeps queued can not stall the lines
-// behind it.
+// behind it. A failure is recorded, not told: telling is a submit too.
 function submit($: Dollar) {
   if (submitted || !held.length) return
   const { text, taken } = take($)
   submitted = true
   $.prompt.submit({ text })
-    .then(taken)
-    .catch(err => $.ui.log(`watchd: submit failed: ${err}`, { to: 'debug' }))
+    .then(() => { ok('submit', false); taken() })
+    .catch(err => fail('submit', err, false))
     .finally(() => { submitted = false; flush($) })
 }
 
@@ -127,7 +147,7 @@ function flush($: Dollar) {
     await $.clock.sleep(BATCH_MS)
     timer = false
     if (!turn) submit($)
-  })()
+  })().catch(() => { timer = false })
 }
 
 // What /watchd lists: per watch, its command, state and traffic.
@@ -146,6 +166,7 @@ const md = (t: string) => t.replace(/[`*_\\]/g, c => '\\' + c)
 function report(now: number): string {
   // Markdown merges single newlines: a block per watch, hard breaks inside.
   const blocks = [`**watchd** \`${home}\` · turn **${turn ? 'running' : 'idle'}** · held **${held.length}**`]
+  for (const [part, error] of problems) blocks.push(`⚠️ **${md(part)}** ${md(error)}`)
   for (const [name, i] of info) {
     const rows = [`${DOT[i.state] ?? '⚪'} **${name}** ${i.state} ${ago(now - i.since)} · ${i.lines} lines` +
       ` · last ${i.last ? ago(now - i.last) + ' ago' : '–'} · ${i.restarts} restarts${seenOf.has(name) ? ' · 👀 seen' : ''}`,
@@ -173,12 +194,15 @@ export const register: Register = on => {
   // Answered here, ahead of the permission check: the board is the session's
   // own, nothing outside it runs.
   on('tool.call', { tool: SCHED_MATCH }, async ($, e) => {
-    if (!schedTool) return { deny: `watchd: no ${CONFIG} in this session's directory, so no schedule` }
+    if (!schedTool) {
+      const why = problems.get('data folder') ?? problems.get('schedule')
+      return { deny: why ? `watchd: the schedule did not start: ${why}` : `watchd: no ${home}/${CONFIG}, so no schedule` }
+    }
     try {
       const text: string = await schedTool(e as unknown as Record<string, unknown>)
       return { result: text } as { result: never }
     } catch (err) {
-      return { deny: `schedule: ${err instanceof Error ? err.message : err}` }
+      return { deny: `schedule: ${said(err)}` }
     }
   })
 
@@ -224,12 +248,12 @@ export const register: Register = on => {
     const result = await next(e)
     if (started) return result
     started = true
-    await $.command.register({ name: 'watchd', description: 'List the watches: state, uptime, lines, last line, command' })
 
-    // Pinned at start: the session's working directory moves with a `cd` in
-    // its shell, and a relative config path would then read as missing and
-    // stop every watch.
-    const dir = e.cwd
+    // The project root, not e.cwd: e.cwd is where the session's shell stands
+    // now, and at a reload that is wherever its last `cd` left it. A reload
+    // there read the config of another directory, found none, and started
+    // nothing; the root is where the session started, whatever its shell did.
+    const dir = await $.session.root()
     home = dir
     const config = `${dir}/${CONFIG}`
 
@@ -241,8 +265,25 @@ export const register: Register = on => {
       flush($)
     }
 
+    // A part that fails says so once, as it starts failing and as it stops;
+    // failing the same way again says nothing new. `tell: false` records it
+    // without a line (a failing submit can not carry its own news).
+    fail = (part, err, tell = true) => {
+      const error = said(err)
+      $.ui.log(`watchd ${part}: ${error}`, { to: 'debug' })
+      if (problems.get(part) === error) return
+      problems.set(part, error)
+      if (tell) emit('watchd', `${part}: ${error}`)
+      showStatus()
+    }
+    ok = (part, tell = true) => {
+      if (!problems.delete(part)) return
+      if (tell) emit('watchd', `${part}: works again`)
+      showStatus()
+    }
+
     // The engine already prefixes the plugin's name: `6 watches · ⏰ 2, next
-    // Mon 09:00`, or `5/6 watches, gmail down · ...`.
+    // Mon 09:00`, or `5/6 watches, gmail down · ...`, `⚠ schedule` last.
     let schedStatus = ''
     const showStatus = () => {
       const parts: string[] = []
@@ -252,6 +293,7 @@ export const register: Register = on => {
         parts.push(down.length ? `${states.size - down.length}/${n}, ${down.join(' ')} down` : n)
       }
       if (schedStatus) parts.push(schedStatus)
+      if (problems.size) parts.push(`⚠ ${[...problems.keys()].join(', ')}`)
       $.ui.status(parts.length ? parts.join(' · ') : undefined)
       exportState()
     }
@@ -259,7 +301,6 @@ export const register: Register = on => {
     // The snapshot (snapshot.ts) to its file whenever it changes: written
     // beside it, then renamed over it, so a reader never sees half of one.
     // One write at a time; what changes meanwhile goes in the next.
-    let env: Record<string, string> = {}
     let stateFile: string | undefined
     let pid: number | undefined
     let tmp = ''
@@ -277,17 +318,18 @@ export const register: Register = on => {
           while (stale) {
             stale = false
             const text = JSON.stringify(snapshot(dir, pid, info, schedBoard?.board, await $.clock.now(),
-              schedBoard?.tz ?? S.systemTz())) + '\n'
+              schedBoard?.tz ?? S.systemTz(), problems)) + '\n'
             if (text === exported) continue
             await $.fs.write(tmp, text)
             const { exitCode, stderr } = await $.process.run(['mv', '-f', '--', tmp, file])
             if (exitCode !== 0) throw new Error(`mv: ${stderr.trim()}`)
             exported = text
           }
-        } catch (err) {
-          $.ui.log(`watchd: writing ${file} failed: ${err}`, { to: 'debug' })
-        } finally {
           exporting = false
+          ok('state file')
+        } catch (err) {
+          exporting = false
+          fail('state file', `writing ${file}: ${said(err)}`)
         }
       })()
     }
@@ -301,15 +343,37 @@ export const register: Register = on => {
       showStatus()
     }
 
+    // The plugin's data folder, which holds the board and the state file:
+    // asked for once, the first time a config is there, and it never fails
+    // the caller (a failure is a problem, and the answer undefined).
+    let data: Promise<Record<string, string> | undefined> | undefined
+    const dataFolder = () => data ??= (async () => {
+      try {
+        const env = await $.process.hookEnv()
+        if (!env.CLAUDE_PLUGIN_DATA) throw new Error('no CLAUDE_PLUGIN_DATA')
+        pid = Number(env.CLAUDE_PID) || undefined
+        stateFile = `${env.CLAUDE_PLUGIN_DATA}/state/${S.slug(dir)}.json`
+        tmp = `${stateFile}.${pid ?? S.newId()}.tmp`  // two sessions in one directory: each its own
+        ok('data folder')
+        if (lastText !== undefined) exportState()  // late: the watches are up already
+        return env
+      } catch (err) {
+        fail('data folder', err)
+        return undefined
+      }
+    })()
 
     // The schedule board of this directory. Every change is read, changed and
     // written under `serial`, so the tick and the tool never interleave here;
     // another session in the same directory only adds and removes tasks (the
     // lease keeps its tick quiet), a narrow window this accepts.
     const startSchedule = async () => {
-      const data = env.CLAUDE_PLUGIN_DATA
-      if (!data) throw new Error('no CLAUDE_PLUGIN_DATA')
-      const file = `${data}/schedule/${S.slug(dir)}.json`
+      const env = await dataFolder()
+      if (!env) {
+        schedInfo = 'not started: no data folder'
+        return
+      }
+      const file = `${env.CLAUDE_PLUGIN_DATA}/schedule/${S.slug(dir)}.json`
       // The process, not the session: a /clear changes the session id, a
       // reload of this module starts over, the process stays.
       const owner = `pid ${env.CLAUDE_PID || S.newId()}`
@@ -343,8 +407,9 @@ export const register: Register = on => {
         await save(b)
         inflight.delete(id)
         describe(b, await $.clock.now())
-      }).catch(err => $.ui.log(`watchd schedule: removing ${id} failed: ${err}`, { to: 'debug' }))
+      }).catch(err => fail('board', `removing ${id} from ${file}: ${said(err)}`))
 
+      // A tick that fails is a problem until one goes through.
       const tick = () => serial(async () => {
         const now = await $.clock.now()
         let b: S.Board
@@ -353,18 +418,22 @@ export const register: Register = on => {
         } catch (err) {
           schedInfo = `unreadable board \`${file}\`: ${err}`
           schedBoard = undefined
-          return
+          throw new Error(`unreadable ${file}: ${said(err)}`)
         }
-        if (b.lease && b.lease.owner !== owner && now - b.lease.beat < S.LEASE_MS) return describe(b, now)
+        if (b.lease && b.lease.owner !== owner && now - b.lease.beat < S.LEASE_MS) {
+          describe(b, now)
+          return ok('board')
+        }
         b.lease = { owner, beat: now }
         const fires = S.due(b, now, inflight, tz)
         await save(b)
         describe(b, now)
+        ok('board')
         for (const f of fires) {
           if (f.oneShot) inflight.add(f.id)
           emit('schedule', f.text, f.oneShot ? () => delivered(f.id) : undefined)
         }
-      }).catch(err => $.ui.log(`watchd schedule: tick failed: ${err}`, { to: 'debug' }))
+      }).catch(err => fail('board', err))
 
       schedTool = async input => {
         const str = (k: string) => typeof input[k] === 'string' && (input[k] as string).trim() ? (input[k] as string).trim() : undefined
@@ -392,19 +461,19 @@ export const register: Register = on => {
         const label = str('label')
         if (label) task.label = label
         if (ttz) task.tz = ttz
-        let said: string
+        let verdict: string
         if (action === 'at') {
           const when = str('when')
           if (!when) throw new Error('at needs when')
           task.at = S.parseWhen(when, now, ttz ?? tz)
-          said = task.at <= now ? 'added, in the past: fires at the next tick' : 'added'
+          verdict = task.at <= now ? 'added, in the past: fires at the next tick' : 'added'
         } else {
           const cron = str('cron')
           if (!cron) throw new Error('cron needs cron')
           const c = S.parseCron(cron)
           task.cron = cron
           const upcoming = S.nextCron(c, now, ttz ?? tz)
-          said = upcoming === undefined ? 'added, but it matches no minute within a year' : 'added'
+          verdict = upcoming === undefined ? 'added, but it matches no minute within a year' : 'added'
         }
         await serial(async () => {
           const b = await load()
@@ -412,9 +481,20 @@ export const register: Register = on => {
           await save(b)
           describe(b, now)
         })
-        return `${said}\n${S.listing({ tasks: [task], cronFired: {} }, now, tz)}`
+        return `${verdict}\n${S.listing({ tasks: [task], cronFired: {} }, now, tz)}`
       }
 
+      // The tick runs from here on whatever the registration does: the board
+      // is the schedule, the tool only the model's way in.
+      void tick()
+      $.clock.every(TICK_MS, () => { void tick() })
+      // On the way out the lease goes, so the next session ticks at once.
+      schedRelease = () => serial(async () => {
+        const b = await load()
+        if (b.lease?.owner !== owner) return
+        delete b.lease
+        await save(b)
+      })
       await $.tool.register({
         name: SCHED_TOOL,
         isDeferred: false,
@@ -441,18 +521,9 @@ export const register: Register = on => {
           },
           required: ['action'],
         },
-      })
-      // On the way out the lease goes, so the next session ticks at once.
-      schedRelease = () => serial(async () => {
-        const b = await load()
-        if (b.lease?.owner !== owner) return
-        delete b.lease
-        await save(b)
-      })
-      void tick()
-      $.clock.every(TICK_MS, () => { void tick() })
+      }).then(() => ok('schedule tool'), err => fail('schedule tool', err))
     }
-    let scheduling = false
+    let scheduling: Promise<void> | undefined
 
     const run = async (w: Watch, entry: Entry) => {
       const argv = w.argv ?? ['bash', '-c', w.command as string]
@@ -501,41 +572,44 @@ export const register: Register = on => {
       }
     }
 
+    // Reads the config and starts, stops and restarts the watches. It awaits
+    // the config's file alone: the schedule is set going from here, never
+    // waited for, so `busy` never outlives a read.
     let lastText: string | undefined
     let busy = false
     const reconcile = async () => {
       if (busy) return
       busy = true
       try {
-        const text = (await $.fs.exists(config)) ? ((await $.fs.read(config)) as string) : ''
-        // Awaited, so the tool is listed from the session's first turn.
-        if (text && !scheduling) {
-          scheduling = true
-          // The plugin's data folder holds the board and the state file;
-          // asked for only once there is a config, so the watches carry
-          // WATCHD_STATE from their start.
-          try {
-            env = await $.process.hookEnv()
-            pid = Number(env.CLAUDE_PID) || undefined
-            if (env.CLAUDE_PLUGIN_DATA) stateFile = `${env.CLAUDE_PLUGIN_DATA}/state/${S.slug(dir)}.json`
-            tmp = `${stateFile}.${pid ?? S.newId()}.tmp`  // two sessions in one directory: each its own
-          } catch (err) {
-            $.ui.log(`watchd: no plugin data folder: ${err}`, { to: 'debug' })
-          }
-          await startSchedule().catch(err => {
-            schedInfo = `failed to start: ${err}`
-            $.ui.log(`watchd schedule: ${err}`, { to: 'debug' })
-          })
+        let text: string
+        try {
+          text = (await $.fs.exists(config)) ? ((await $.fs.read(config)) as string) : ''
+        } catch (err) {
+          fail(`reading ${CONFIG}`, `${config}: ${said(err)}`)
+          return
         }
+        ok(`reading ${CONFIG}`)
+        // A config, and the data folder not asked for yet: ask, and look again
+        // once it answers, so the first watches carry WATCHD_STATE. Not
+        // awaited: should it never answer, the next poll goes on without it.
+        if (text && !data) {
+          void dataFolder().then(() => reconcile())
+          return
+        }
+        if (text) scheduling ??= startSchedule().catch(err => {
+          schedInfo = `failed to start: ${said(err)}`
+          fail('schedule', err)
+        })
         if (text === lastText) return
         lastText = text
         let watches: Watch[] = []
         try {
           if (text) watches = JSON.parse(text).watches ?? []
         } catch (err) {
-          emit('watchd', `${CONFIG} is not valid JSON, watches left as they were: ${err}`)
+          fail(CONFIG, `not valid JSON, watches left as they were: ${said(err)}`)
           return
         }
+        ok(CONFIG)
         const want = new Map<string, Watch>()
         for (const w of watches) {
           if (isValid(w)) want.set(w.name, w)
@@ -564,15 +638,26 @@ export const register: Register = on => {
           void run(w, entry)
         }
         showStatus()
-      } catch (err) {
-        $.ui.log(`watchd: reading ${CONFIG} failed: ${err}`, { to: 'debug' })
       } finally {
         busy = false
       }
     }
 
-    await reconcile()
+    // The poll first, before anything is awaited: from here on the watches
+    // follow the config whatever the steps below do. The command goes out
+    // with it: /watchd is how a person sees what the rest is waiting on.
     $.clock.every(POLL_MS, () => { void reconcile() })
+    const command = $.command.register({ name: 'watchd', description: 'List the watches: state, uptime, lines, last line, command' })
+      .catch(err => fail('/watchd command', err))
+    // With a config, the data folder before the first look, so the first
+    // watches carry WATCHD_STATE. Should it never answer, the poll above
+    // starts them without it.
+    if (await $.fs.exists(config).catch(() => false)) await dataFolder()
+    await reconcile()
+    // The schedule's tool and the command, so both are there from the
+    // session's first turn; neither holds up a watch.
+    await scheduling
+    await command
     return result
   })
 }

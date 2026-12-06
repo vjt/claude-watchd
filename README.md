@@ -60,8 +60,9 @@ Ask for it. The plugin ships a skill, `watchd:watch`, so in any session:
 
 Claude writes the entry, tries the command by hand, checks that it started,
 and keeps it quiet, flushed and replay-free (the rules below). The file it
-edits is `.claude/watchd.json`, under the session's working directory, and you
-can of course write it yourself:
+edits is `.claude/watchd.json` in the session's project root, the directory the
+session started in (a `cd` in its shell does not move it), and you can of
+course write it yourself:
 
 ```json
 {
@@ -73,7 +74,7 @@ can of course write it yourself:
 ```
 
 - `argv` runs as is; `command` runs under `bash -c`.
-- Relative paths resolve against the session's working directory.
+- Relative paths resolve against the project root.
 - The file is re-read every 5 seconds: add an entry and it starts, remove it and
   it stops, change it and it restarts. No restart of the session needed, so a
   temporary watch is one edit away.
@@ -168,14 +169,23 @@ bash tools/alarms.sh
   which is reported too.
 - An unreadable or invalid `watchd.json` is reported, and the running watches
   are left as they were.
+- The watches depend on the config alone. The data folder, the schedule's
+  tool and the board are set up beside them: one that fails, or never
+  answers, costs the schedule or the state file, never a watch.
+- Anything else that fails (the data folder, the schedule's tool, the board,
+  the state file, a watch's `seen` command) is a problem until it works again:
+  `⚠ <part>` in the status line, a line in `/watchd`, an entry under
+  `problems` in the state file, and a `[watchd] <part>: <error>` line to the
+  model when it starts, `[watchd] <part>: works again` when it ends. The same
+  failure again says nothing new.
 - The status line reads `3 watches · ⏰ 2, next Mon 09:00 backups`, or
-  `2/3 watches, alarms down`.
+  `2/3 watches, alarms down · ⚠ board`.
 - stderr of a watch goes to the debug log (`claude --debug`), not to the model.
 
 ## Telling watchd is on
 
 Every child, and everything it forks, carries `WATCHD=<name>` and
-`WATCHD_DIR=<session working directory>` in its environment. A startup script
+`WATCHD_DIR=<project root>` in its environment. A startup script
 that would otherwise attach `Monitor`s checks for its own project, since other
 sessions' watches carry their own directory:
 
@@ -214,6 +224,28 @@ reader never sees half of it:
   board.
 - `pid` is the session's: when it is gone, so are the watches. With two
   sessions in one directory, the last to write wins.
+- `problems`, there only while something fails: part → error, as above
+  (`{ "board": "unreadable …" }`).
+
+## Telling watchd is dead
+
+The state file is written on change, so it cannot say that nothing changes
+because nothing runs. The board's lease can: the session that ticks a board
+beats its lease every 15 seconds, and the lease names its process. A lease
+whose process still runs, but whose beat is 90 seconds old (`LEASE_MS`) or
+more, is a watchd that stopped inside a live session. `scripts/watchd-check`
+reads every board in the data folder and says so, one line each, with the
+number of processes that carry the directory as `WATCHD_DIR`; it exits 1 when
+one is dead:
+
+```
+ok   /home/me/project: pid 4242, beat 3s ago; 9 watch processes
+DEAD /home/me/other: pid 4343, beat 5309s ago; 0 watch processes
+gone /home/me/old: pid 4444, beat 86000s ago
+```
+
+`gone` is a session that ended without releasing its lease (a crash, a kill):
+the next one in that directory takes it.
 
 ## Known gaps
 
@@ -227,6 +259,9 @@ reader never sees half of it:
   only when its files change, at the end of each session's turn), a line that
   arrives before the new turn's first tool batch can still be queued behind
   that turn.
+- **A reload restarts every watch.** The old copy's children are stopped and
+  the new copy starts its own; lines it held for the model at that moment are
+  lost.
 - `/clear` does not run `session.start` again; the watches outlive it.
 
 ## License

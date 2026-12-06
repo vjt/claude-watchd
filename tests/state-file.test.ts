@@ -12,6 +12,7 @@ test('the state file: renamed into place on start, on lines, on an exit; its pat
   ])
   const writes: string[] = []
   const renames: string[][] = []
+  on('session.root', async () => ({ value: '/p' }))
   on('process.hookEnv', async () => ({ value: { CLAUDE_PLUGIN_DATA: '/data', CLAUDE_PID: '4242' } }))
   on('fs.exists', async ($, e) => ({ value: files.has(e.path) }))
   on('fs.read', async ($, e) => {

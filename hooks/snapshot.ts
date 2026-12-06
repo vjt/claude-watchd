@@ -30,11 +30,12 @@ export type Snapshot = {
     next?: number   // epoch ms; absent for a cron that matches nothing within a year
     prompt: string
   }[]
+  problems?: Record<string, string>  // what fails now, part → error; absent when nothing does
 }
 
 // The watches in the config's order, the tasks soonest first.
 export function snapshot(dir: string, pid: number | undefined, watches: Iterable<[string, WatchInfo]>,
-  board: S.Board | undefined, now: number, tz: string): Snapshot {
+  board: S.Board | undefined, now: number, tz: string, problems: Iterable<[string, string]> = []): Snapshot {
   const out: Snapshot = { dir, ...(pid !== undefined ? { pid } : {}), tz, watches: [], tasks: [] }
   for (const [name, i] of watches)
     out.watches.push({ name, state: i.state, since: i.since, restarts: i.restarts, lines: i.lines,
@@ -43,5 +44,7 @@ export function snapshot(dir: string, pid: number | undefined, watches: Iterable
     out.tasks.push({ id: t.id, ...(t.label ? { label: t.label } : {}),
       ...(t.cron !== undefined ? { kind: 'cron' as const, cron: t.cron } : { kind: 'at' as const }),
       tz: z, ...(next !== undefined ? { next } : {}), prompt: t.prompt })
+  const failing = Object.fromEntries(problems)
+  if (Object.keys(failing).length) out.problems = failing
   return out
 }
