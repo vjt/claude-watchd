@@ -1,5 +1,6 @@
 import type { Hook, Register } from 'claude-code'
 import * as S from './schedule'
+import { snapshot } from './snapshot'
 
 // watchd: long-lived event watchers for a Claude Code session, with no
 // 30-minute cap. A watch is a command; each line it prints on stdout is an
@@ -29,6 +30,8 @@ import * as S from './schedule'
 // WATCHD_DIR=<session cwd> in its environment, so a script can tell watchd
 // is on for its project (other sessions' watches carry other dirs):
 //   grep -lsxzF "WATCHD_DIR=$PWD" /proc/[0-9]*/environ
+// and WATCHD_STATE=<file>: the watches and the schedule as JSON (snapshot.ts),
+// rewritten by a rename whenever they change, for a status page to show.
 //
 // With the config, the session also gets a durable schedule (schedule.ts): a
 // tool, mcp__watchd__schedule, that adds prompts due at a time or on a cron,
@@ -250,6 +253,43 @@ export const register: Register = on => {
       }
       if (schedStatus) parts.push(schedStatus)
       $.ui.status(parts.length ? parts.join(' · ') : undefined)
+      exportState()
+    }
+
+    // The snapshot (snapshot.ts) to its file whenever it changes: written
+    // beside it, then renamed over it, so a reader never sees half of one.
+    // One write at a time; what changes meanwhile goes in the next.
+    let env: Record<string, string> = {}
+    let stateFile: string | undefined
+    let pid: number | undefined
+    let tmp = ''
+    let exported = ''
+    let exporting = false
+    let stale = false
+    const exportState = () => {
+      if (!stateFile) return
+      stale = true
+      if (exporting) return
+      exporting = true
+      const file = stateFile
+      void (async () => {
+        try {
+          while (stale) {
+            stale = false
+            const text = JSON.stringify(snapshot(dir, pid, info, schedBoard?.board, await $.clock.now(),
+              schedBoard?.tz ?? S.systemTz())) + '\n'
+            if (text === exported) continue
+            await $.fs.write(tmp, text)
+            const { exitCode, stderr } = await $.process.run(['mv', '-f', '--', tmp, file])
+            if (exitCode !== 0) throw new Error(`mv: ${stderr.trim()}`)
+            exported = text
+          }
+        } catch (err) {
+          $.ui.log(`watchd: writing ${file} failed: ${err}`, { to: 'debug' })
+        } finally {
+          exporting = false
+        }
+      })()
     }
 
     // A loop left behind by a stop must not touch the state of its successor.
@@ -267,7 +307,6 @@ export const register: Register = on => {
     // another session in the same directory only adds and removes tasks (the
     // lease keeps its tick quiet), a narrow window this accepts.
     const startSchedule = async () => {
-      const env = await $.process.hookEnv()
       const data = env.CLAUDE_PLUGIN_DATA
       if (!data) throw new Error('no CLAUDE_PLUGIN_DATA')
       const file = `${data}/schedule/${S.slug(dir)}.json`
@@ -294,7 +333,7 @@ export const register: Register = on => {
         schedInfo = `${b.tasks.length} tasks (${cron} cron, ${b.tasks.length - cron} at)` +
           `${soon ? ` · next ${soon}` : ''} · ${mine ? 'ticked here' : 'ticked by another session'} · ${file}`
         schedStatus = b.tasks.length ? `⏰ ${b.tasks.length}${soon ? `, next ${soon}` : ''}` : ''
-        if (schedStatus !== lastStatus) { lastStatus = schedStatus; showStatus() }
+        if (schedStatus !== lastStatus) { lastStatus = schedStatus; showStatus() } else exportState()
       }
 
       // A one-shot leaves the board once its line is in front of the model.
@@ -426,7 +465,8 @@ export const register: Register = on => {
         let partial = ''
         let how: string
         try {
-          const child = $.process.spawn({ argv, cwd: dir, env: { WATCHD: w.name, WATCHD_DIR: dir } })
+          const child = $.process.spawn({ argv, cwd: dir,
+            env: { WATCHD: w.name, WATCHD_DIR: dir, ...(stateFile ? { WATCHD_STATE: stateFile } : {}) } })
           entry.child = child
           for await (const { stream, text } of child) {
             if (stream === 'stderr') {
@@ -440,6 +480,7 @@ export const register: Register = on => {
               if (i && entries.get(w.name) === entry) { i.lines++; i.last = await $.clock.now(); i.lastLine = line }
               emit(w.name, line)
             }
+            exportState()
           }
           const { code, signal } = await child.result
           how = signal ? `signal ${signal}` : `code ${code}`
@@ -448,9 +489,10 @@ export const register: Register = on => {
         }
         if (entry.stopped) return
         if (partial.trim()) emit(w.name, partial)
-        fails = (await $.clock.now()) - startedAt > STABLE_MS ? 1 : fails + 1
+        const ended = await $.clock.now()
+        fails = ended - startedAt > STABLE_MS ? 1 : fails + 1
         const dead = fails >= MAX_FAILS
-        if (i && entries.get(w.name) === entry) i.restarts++
+        if (i && entries.get(w.name) === entry) { i.restarts++; i.since = ended }
         setState(w.name, entry, dead ? 'dead' : 'restarting')
         emit('watchd', `${w.name} exited (${how}); ` +
           (dead ? `given up after ${fails} quick exits` : `restarting in ${RESTART_MS / 1000}s`))
@@ -469,6 +511,17 @@ export const register: Register = on => {
         // Awaited, so the tool is listed from the session's first turn.
         if (text && !scheduling) {
           scheduling = true
+          // The plugin's data folder holds the board and the state file;
+          // asked for only once there is a config, so the watches carry
+          // WATCHD_STATE from their start.
+          try {
+            env = await $.process.hookEnv()
+            pid = Number(env.CLAUDE_PID) || undefined
+            if (env.CLAUDE_PLUGIN_DATA) stateFile = `${env.CLAUDE_PLUGIN_DATA}/state/${S.slug(dir)}.json`
+            tmp = `${stateFile}.${pid ?? S.newId()}.tmp`  // two sessions in one directory: each its own
+          } catch (err) {
+            $.ui.log(`watchd: no plugin data folder: ${err}`, { to: 'debug' })
+          }
           await startSchedule().catch(err => {
             schedInfo = `failed to start: ${err}`
             $.ui.log(`watchd schedule: ${err}`, { to: 'debug' })

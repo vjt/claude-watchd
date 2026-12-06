@@ -1,6 +1,6 @@
 {
   "name": "watchd",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Session-long event watchers for Claude Code with no 30-minute cap, and a durable schedule: stdout lines and due prompts wake an idle session or get in between tool calls",
   "license": "MIT",
   "author": {

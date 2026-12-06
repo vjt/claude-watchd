@@ -183,6 +183,38 @@ sessions' watches carry their own directory:
 grep -lsxzF "WATCHD_DIR=$PWD" /proc/[0-9]*/environ | wc -l
 ```
 
+## The state file
+
+For a page or a script that shows the session from outside, the watches and
+the schedule are also a file, `$CLAUDE_PLUGIN_DATA/state/<project>.json`, and
+every child gets its path as `WATCHD_STATE`. It is rewritten whenever
+something in it changes (a state, a line, a task), always by a rename, so a
+reader never sees half of it:
+
+```json
+{
+  "dir": "/home/me/project", "pid": 4242, "tz": "Europe/Rome",
+  "watches": [
+    { "name": "bot", "state": "up", "since": 1796554957288, "restarts": 0, "lines": 41, "last": 1796554900000 },
+    { "name": "alarms", "state": "restarting", "since": 1796555012000, "restarts": 1, "lines": 0 }
+  ],
+  "tasks": [
+    { "id": "3f9a0c12", "label": "backups", "kind": "cron", "cron": "0 9 * * 1",
+      "tz": "Europe/Rome", "next": 1796972400000, "prompt": "check the backups" }
+  ]
+}
+```
+
+- Times are epoch milliseconds. `since` is when the watch entered its state
+  (`up`, `restarting`, `dead`); `lines` counts what it handed on since this
+  session (or a reload of the mod) started it, `last` is when the last came.
+- The tasks are soonest first; `next` is missing for a cron that matches
+  nothing within a year.
+- No command and none of the lines' words; the prompts are there, as on the
+  board.
+- `pid` is the session's: when it is gone, so are the watches. With two
+  sessions in one directory, the last to write wins.
+
 ## Known gaps
 
 - **Nothing gets in during a single tool call.** A blocking hook or a long
