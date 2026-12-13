@@ -97,13 +97,18 @@ const problems = new Map<string, string>()
 let fail: (part: string, err: unknown, tell?: boolean) => void = (part, err) => { problems.set(part, said(err)) }
 let ok: (part: string, tell?: boolean) => void = part => { problems.delete(part) }
 
-// Takes what is held, as the text the model reads, and runs the `seen`
-// command of each watch with lines in it, those lines on its stdin (no
-// prefix), so a watch can tell its source they reached the model. `taken`
-// runs the lines' own callbacks: the caller calls it once the text is in.
-function take($: Dollar): { text: string; taken: () => void } {
+// Takes what is held: the lines, and the text the model reads.
+function take(): { batch: Held[]; text: string } {
   const batch = held
   held = []
+  return { batch, text: batch.map(h => `[${h.name}] ${h.line}`).join('\n') }
+}
+
+// Once a batch is in: runs the `seen` command of each watch with lines in it,
+// those lines on its stdin (no prefix), so a watch can tell its source they
+// reached the model, and the lines' own callbacks. Never before: a source told
+// of a line that never got in has lost it.
+function taken($: Dollar, batch: Held[]) {
   const byName = new Map<string, string[]>()
   for (const { name, line } of batch) byName.set(name, [...(byName.get(name) ?? []), line])
   for (const [name, lines] of byName) {
@@ -118,25 +123,36 @@ function take($: Dollar): { text: string; taken: () => void } {
       }
     })()
   }
-  const taken = () => {
-    for (const h of batch) {
-      try { h.onTaken?.() } catch (err) { $.ui.log(`watchd ${h.name}: ${err}`, { to: 'debug' }) }
-    }
+  for (const h of batch) {
+    try { h.onTaken?.() } catch (err) { $.ui.log(`watchd ${h.name}: ${err}`, { to: 'debug' }) }
   }
-  return { text: batch.map(h => `[${h.name}] ${h.line}`).join('\n'), taken }
 }
 
 // Submits what is held, unless a prompt of ours is still waiting for its turn.
 // Never awaited, so a prompt the engine keeps queued can not stall the lines
 // behind it. A failure is recorded, not told: telling is a submit too.
+// A prompt that did not get in (refused with `{ drop }`: after a Stop the
+// engine refuses plugin input until the person sends some; or failed) puts its
+// lines back in front, and is not retried at once, which would loop for as
+// long as the refusal lasts: the next line, turn or batch of tool calls takes
+// them. 2026-12-13: four voice messages lost this way after an Esc.
 function submit($: Dollar) {
   if (submitted || !held.length) return
-  const { text, taken } = take($)
+  const { batch, text } = take()
   submitted = true
+  let landed = false
   $.prompt.submit({ text })
-    .then(() => { ok('submit', false); taken() })
-    .catch(err => fail('submit', err, false))
-    .finally(() => { submitted = false; flush($) })
+    .then(r => {
+      if (r.drop !== undefined) throw new Error(`refused: ${r.drop}`)
+      landed = true
+      ok('submit', false)
+      taken($, batch)
+    })
+    .catch(err => {
+      held = [...batch, ...held]
+      fail('submit', err, false)
+    })
+    .finally(() => { submitted = false; if (landed) flush($) })
 }
 
 // Idle: submit what is held, one prompt per BATCH_MS.
@@ -235,8 +251,8 @@ export const register: Register = on => {
     turn ??= 'running'
     if (!held.length) return result
     try {
-      const { text, taken } = take($)
-      taken()
+      const { batch, text } = take()
+      taken($, batch)
       return { ...result, additionalContext: [...(result.additionalContext ?? []), text] }
     } catch (err) {
       $.ui.log(`watchd: handing lines over failed: ${err}`, { to: 'debug' })
