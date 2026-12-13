@@ -67,6 +67,9 @@ test('a refused prompt: its lines stay held, unseen, and go in with the next lin
   expect(prompts).toEqual([])
   expect(acked).toEqual([])                                 // not seen: it never reached the model
   expect(status.at(-1)).toBe('1 watch · ⚠ submit')
+  const state = () => JSON.parse(files.get('/data/state/-p.json')!)
+  expect(state().held).toEqual({ voce: 1 })               // what waits, for voce's page
+  expect(state().problems).toEqual({ submit: 'refused: a Stop stands' })
 
   await clock.advance(60_000)                               // no retry loop
   expect(tries.length).toBe(1)
@@ -77,4 +80,6 @@ test('a refused prompt: its lines stay held, unseen, and go in with the next lin
   expect(prompts).toEqual(['[voce] MSG one\n[voce] MSG two'])
   expect(acked).toEqual(['MSG one\nMSG two\n'])
   expect(status.at(-1)).toBe('1 watch')
+  expect(state()).not.toHaveProperty('held')
+  expect(state()).not.toHaveProperty('problems')
 })

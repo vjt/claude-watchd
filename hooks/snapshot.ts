@@ -31,11 +31,13 @@ export type Snapshot = {
     prompt: string
   }[]
   problems?: Record<string, string>  // what fails now, part → error; absent when nothing does
+  held?: Record<string, number>      // lines waiting for the model, by watch; absent when none
 }
 
 // The watches in the config's order, the tasks soonest first.
 export function snapshot(dir: string, pid: number | undefined, watches: Iterable<[string, WatchInfo]>,
-  board: S.Board | undefined, now: number, tz: string, problems: Iterable<[string, string]> = []): Snapshot {
+  board: S.Board | undefined, now: number, tz: string, problems: Iterable<[string, string]> = [],
+  held: Iterable<{ name: string }> = []): Snapshot {
   const out: Snapshot = { dir, ...(pid !== undefined ? { pid } : {}), tz, watches: [], tasks: [] }
   for (const [name, i] of watches)
     out.watches.push({ name, state: i.state, since: i.since, restarts: i.restarts, lines: i.lines,
@@ -46,5 +48,8 @@ export function snapshot(dir: string, pid: number | undefined, watches: Iterable
       tz: z, ...(next !== undefined ? { next } : {}), prompt: t.prompt })
   const failing = Object.fromEntries(problems)
   if (Object.keys(failing).length) out.problems = failing
+  const waiting: Record<string, number> = {}
+  for (const { name } of held) waiting[name] = (waiting[name] ?? 0) + 1
+  if (Object.keys(waiting).length) out.held = waiting
   return out
 }

@@ -83,10 +83,14 @@ test('the state file: renamed into place on start, on lines, on an exit; its pat
   await clock.settle()
   expect(read().watches[0]).toEqual({ name: 'bot', state: 'up', since: T0, restarts: 0, lines: 2, last: T0 + 5_000 })
   expect(files.get(FILE)).not.toContain('MSG')
+  expect(read().held).toEqual({ bot: 2 })                 // waiting for the batch
+  await clock.advance(200)                                  // the batch goes in
+  expect(prompts).toEqual(['[bot] MSG one\n[bot] MSG two'])
+  expect(read()).not.toHaveProperty('held')
 
   // Nothing changed: nothing written.
   const before = renames.length
-  await clock.advance(15_000)                               // a schedule tick
+  await clock.advance(14_800)                               // to the schedule tick
   expect(renames.length).toBe(before)
 
   // An exit: restarting, since the exit.
@@ -95,6 +99,7 @@ test('the state file: renamed into place on start, on lines, on an exit; its pat
   expect(read().watches[0]).toEqual({ name: 'bot', state: 'restarting', since: T0 + 20_000, restarts: 1, lines: 2, last: T0 + 5_000 })
   await clock.advance(30_000)
   expect(read().watches[0]).toMatchObject({ state: 'up', since: T0 + 50_000, restarts: 1 })
-  expect(renames.length).toBe(before + 2)
+  // restarting (with its exit line waiting), the line delivered, up again
+  expect(renames.length).toBe(before + 3)
   expect(files.has(`${FILE}.4242.tmp`)).toBe(false)
 })

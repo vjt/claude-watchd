@@ -178,6 +178,10 @@ bash tools/alarms.sh
   `problems` in the state file, and a `[watchd] <part>: <error>` line to the
   model when it starts, `[watchd] <part>: works again` when it ends. The same
   failure again says nothing new.
+- A prompt the engine refuses (`{ drop }`, as after an Esc) or fails to take
+  keeps its lines: they go back in front, a `submit` problem says why, and the
+  next line, turn or batch of tool calls takes them. Nothing retries in a
+  loop, and a watch's `seen` runs only once its lines are in.
 - The status line reads `3 watches · ⏰ 2, next Mon 09:00 backups`, or
   `2/3 watches, alarms down · ⚠ board`.
 - stderr of a watch goes to the debug log (`claude --debug`), not to the model.
@@ -226,6 +230,12 @@ reader never sees half of it:
   sessions in one directory, the last to write wins.
 - `problems`, there only while something fails: part → error, as above
   (`{ "board": "unreadable …" }`).
+- `held`, there only while lines wait for the model: watch → how many
+  (`{ "voce": 2 }`). With `problems.submit` reading `refused: the session was
+  stopped and nobody has sent input since`, they wait on an Esc: the engine
+  takes no plugin prompt until the person sends input, and nothing in a
+  plugin gets past that (measured 2026-12-13, `asUser` too). A page can show
+  it and let the person restore the session.
 
 ## Telling watchd is dead
 

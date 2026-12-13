@@ -74,6 +74,9 @@ type Dollar = Parameters<Hook<'session.start'>>[0]
 // Lines waiting for the model, the main loop's running turn, and whether a
 // submitted prompt has yet to start its turn (so no second one goes out).
 let held: Held[] = []
+// Called whenever `held` changes, so the state file says what waits (set by
+// session.start to its export; a no-op before).
+let heldChanged: () => void = () => {}
 let turn: string | undefined
 let submitted = false
 let timer = false
@@ -101,6 +104,7 @@ let ok: (part: string, tell?: boolean) => void = part => { problems.delete(part)
 function take(): { batch: Held[]; text: string } {
   const batch = held
   held = []
+  heldChanged()
   return { batch, text: batch.map(h => `[${h.name}] ${h.line}`).join('\n') }
 }
 
@@ -150,6 +154,7 @@ function submit($: Dollar) {
     })
     .catch(err => {
       held = [...batch, ...held]
+      heldChanged()
       fail('submit', err, false)
     })
     .finally(() => { submitted = false; if (landed) flush($) })
@@ -334,7 +339,7 @@ export const register: Register = on => {
           while (stale) {
             stale = false
             const text = JSON.stringify(snapshot(dir, pid, info, schedBoard?.board, await $.clock.now(),
-              schedBoard?.tz ?? S.systemTz(), problems)) + '\n'
+              schedBoard?.tz ?? S.systemTz(), problems, held)) + '\n'
             if (text === exported) continue
             await $.fs.write(tmp, text)
             const { exitCode, stderr } = await $.process.run(['mv', '-f', '--', tmp, file])
@@ -349,6 +354,7 @@ export const register: Register = on => {
         }
       })()
     }
+    heldChanged = exportState
 
     // A loop left behind by a stop must not touch the state of its successor.
     const setState = (name: string, entry: Entry, s: 'up' | 'restarting' | 'dead') => {
